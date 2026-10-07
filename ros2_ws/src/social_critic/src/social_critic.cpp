@@ -79,6 +79,9 @@ void SocialCritic::initialize()
   getParam(lane_first_sight_min_move_, "lane_first_sight_min_move", 0.25f);
   getParam(lane_ignore_beyond_goal_, "lane_ignore_beyond_goal", false);
   getParam(lane_beyond_goal_margin_, "lane_beyond_goal_margin", 0.5f);
+  getParam(lane_skip_group_members_, "lane_skip_group_members", false);
+  getParam(lane_group_match_radius_, "lane_group_match_radius", 0.0);
+  getParam(lane_group_hold_s_, "lane_group_hold_s", 0.0);
 
   // Reuse the costmap's TF buffer rather than starting a second
   // listener inside controller_server.
@@ -137,6 +140,12 @@ void SocialCritic::initialize()
     "lane at once), people beyond the goal %s",
     lane_first_sight_min_move_, lane_first_sight_confirm_s_,
     lane_ignore_beyond_goal_ ? "ignored" : "not ignored");
+  RCLCPP_INFO(
+    logger_, "SocialCritic: group members get no lane unless closing: %s",
+    (lane_skip_group_members_ && group_aware_) ? "on" : "off");
+  RCLCPP_INFO(
+    logger_, "SocialCritic: group skip match radius %.2f m (0 = match radius of the group), hold %.1f s",
+    lane_group_match_radius_, lane_group_hold_s_);
 }
 
 // /social_groups, from social_group_detector_node_lidarhold_sim.py:
@@ -201,6 +210,23 @@ bool SocialCritic::isNarrowGroupMember(
       }
     }
     ++it;
+  }
+  return false;
+}
+
+bool SocialCritic::isGroupMember(
+  double x, double y, const rclcpp::Time & now, double radius)
+{
+  std::lock_guard<std::mutex> lock(groups_mutex_);
+  for (const auto & kv : groups_) {
+    if ((now - kv.second.last_seen).seconds() > group_timeout_) {
+      continue;
+    }
+    for (const auto & m : kv.second.members) {
+      if (std::hypot(x - m.first, y - m.second) <= radius) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -345,12 +371,27 @@ std::vector<Target> SocialCritic::collectTargets()
     // same pipeline as the group's member positions).
     const float sd = (group_aware_ && isNarrowGroupMember(p.x, p.y, now))
       ? narrow_social_distance_ : social_distance_;
+    bool in_group = false;
+    if (lane_skip_group_members_ && group_aware_) {
+      const double rad = lane_group_match_radius_ > 0.0 ? lane_group_match_radius_ : member_match_radius_;
+      const double now_s = now.seconds();
+      in_group = isGroupMember(p.x, p.y, now, rad);
+      if (in_group && lane_group_hold_s_ > 0.0) {
+        group_member_until_[p.track_id] = now_s + lane_group_hold_s_;
+      } else if (!in_group && lane_group_hold_s_ > 0.0) {
+        auto h = group_member_until_.find(p.track_id);
+        if (h != group_member_until_.end() && now_s <= h->second) {
+          in_group = true;   // was a member a moment ago
+        }
+      }
+    }
 
     if (age <= track_timeout_) {
       // Fresh observation: penalise the reported position, carrying the
       // velocity so score() can propagate it along the rollout.
       out.push_back(toCostmap(p.x, p.y, p.vx, p.vy, 1.0f, sd));
       out.back().track_id = p.track_id;
+      out.back().in_group = in_group;
 
       // The KF's 1 s prediction is only worth adding as a separate
       // target when the critic is NOT propagating targets itself.
@@ -396,6 +437,7 @@ std::vector<Target> SocialCritic::collectTargets()
     out.push_back(toCostmap(cx, cy, p.vx, p.vy, scale, sd));
     out.back().track_id = p.track_id;
     out.back().coasted = true;
+    out.back().in_group = in_group;
   }
 
   return out;
@@ -457,6 +499,12 @@ void SocialCritic::score(CriticData & data)
       t.ux = ex / d;
       t.uy = ey / d;
       t.closing = (t.vx * t.ux + t.vy * t.uy) > pass_side_min_closing_;
+      // lane_skip_group_members_: the speed of a standing member is jitter
+      // (its position estimate jumps by up to 0.3 m and the KF reports
+      // 0.3-0.4 m/s for a moment), so a group member is never "closing".
+      if (t.in_group) {
+        t.closing = false;
+      }
     }
 
     // The estimates as received, before a walker is put on its lane below:
@@ -507,6 +555,15 @@ void SocialCritic::score(CriticData & data)
       };
     for (auto & t : targets) {
       if (t.track_id < 0) {
+        continue;
+      }
+      if (t.in_group) {
+        // lane_skip_group_members_: a member of a standing group gets no
+        // lane and no side decision, whatever the KF velocity says.
+        auto g = lane_axes_.find(t.track_id);
+        if (g != lane_axes_.end()) {
+          lane_axes_.erase(g);
+        }
         continue;
       }
       auto it = lane_axes_.find(t.track_id);
